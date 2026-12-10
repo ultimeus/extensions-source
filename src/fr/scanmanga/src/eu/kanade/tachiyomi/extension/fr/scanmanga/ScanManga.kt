@@ -65,32 +65,29 @@ abstract class ScanManga : KeiSource() {
 
     // Popular
     override suspend fun getPopularMangaList(page: Int): MangasPage {
-        val mangas = client.get("$baseUrl/TOP-Manga-Webtoon-47.html", Fetch.DOCUMENT).asJsoup().select("#carouselTOPContainer div.top").map { element ->
-            SManga.create().apply {
-                val titleElement = element.selectFirst("a.atop")!!
-
-                title = titleElement.text()
-                setUrlWithoutDomain(titleElement.attr("href"))
-                thumbnailUrl = element.selectFirst("img")?.attr("data-original")
-            }
-        }
-
-        return MangasPage(mangas, false)
+        val document = client.get("$baseUrl/TOP-Manga-Webtoon-47.html", Fetch.DOCUMENT).asJsoup()
+        return browseList(document, "#carouselTOPContainer div.top, #liste_series .series-card", "a.atop, a[href]:has(img[alt])")
     }
 
     // Latest
     override suspend fun getLatestMangaList(page: Int): MangasPage {
-        val mangas = client.get(baseUrl, Fetch.DOCUMENT).asJsoup().select("#content_news .publi").map { element ->
+        val document = client.get(baseUrl, Fetch.DOCUMENT).asJsoup()
+        return browseList(document, "#content_news .publi, #content_news .listing", "a.l_manga, a.nom_manga")
+    }
+
+    private fun browseList(document: Document, rowSelector: String, linkSelector: String): MangasPage {
+        val mangas = document.select(rowSelector).mapNotNull { row ->
+            val link = row.selectFirst(linkSelector) ?: return@mapNotNull null
+            val cover = row.selectFirst("img")
+            val titleText = link.selectFirst("img[alt]")?.attr("alt")?.takeIf { it.isNotBlank() } ?: link.text()
+            val href = link.absUrl("href")
+            if (titleText.isBlank() || href.isBlank()) return@mapNotNull null
             SManga.create().apply {
-                val mangaElement = element.selectFirst("a.l_manga")!!
-
-                title = mangaElement.text()
-                setUrlWithoutDomain(mangaElement.attr("href"))
-
-                thumbnailUrl = element.selectFirst("img")?.attr("src")
+                title = titleText
+                setUrlWithoutDomain(href)
+                thumbnailUrl = cover?.let { it.absUrl("data-original").ifBlank { it.absUrl("src") } }
             }
-        }
-
+        }.distinctBy { it.url }
         return MangasPage(mangas, false)
     }
 
@@ -104,6 +101,8 @@ abstract class ScanManga : KeiSource() {
     }
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+        if (query.isBlank()) return getPopularMangaList(page)
+
         val url = baseSearchUrl.toHttpUrl().newBuilder()
             .addQueryParameter("term", query)
             .build()

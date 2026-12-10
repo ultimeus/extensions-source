@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.extension.fr.scanmanga
 import android.content.ComponentName
 import android.content.Intent
 import android.util.Base64
+import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
@@ -22,6 +23,7 @@ import keiyoushi.utils.runWebView
 import keiyoushi.utils.toJsonString
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonElement
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -64,8 +66,10 @@ abstract class ScanManga : KeiSource() {
         .add("X-Requested-With", "")
 
     // Popular
-    override suspend fun getPopularMangaList(page: Int): MangasPage {
-        val document = client.get("$baseUrl/TOP-Manga-Webtoon-47.html", Fetch.DOCUMENT).asJsoup()
+    override suspend fun getPopularMangaList(page: Int): MangasPage = getRanking(rankings.first().second)
+
+    private suspend fun getRanking(path: String): MangasPage {
+        val document = client.get("$baseUrl/$path", Fetch.DOCUMENT).asJsoup()
         return browseList(document, "#carouselTOPContainer div.top, #liste_series .series-card", "a.atop, a[href]:has(img[alt])")
     }
 
@@ -91,6 +95,10 @@ abstract class ScanManga : KeiSource() {
         return MangasPage(mangas, false)
     }
 
+    private class RankingFilter : Filter.Select<String>("Classement", rankings.map { it.first }.toTypedArray())
+
+    override fun getFilterList(data: JsonElement?): FilterList = FilterList(RankingFilter())
+
     // Search
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
         if (url.topPrivateDomain() != domain || !MANGA_PATH_REGEX.matches(url.encodedPath)) return null
@@ -101,7 +109,11 @@ abstract class ScanManga : KeiSource() {
     }
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
-        if (query.isBlank()) return getPopularMangaList(page)
+        val ranking = filters.filterIsInstance<RankingFilter>().firstOrNull()?.state ?: 0
+        if (ranking != 0 || query.isBlank()) {
+            val result = getRanking(rankings.getOrElse(ranking) { rankings.first() }.second)
+            return if (query.isBlank()) result else MangasPage(result.mangas.filter { it.title.contains(query.trim(), ignoreCase = true) }, false)
+        }
 
         val url = baseSearchUrl.toHttpUrl().newBuilder()
             .addQueryParameter("term", query)
@@ -342,6 +354,26 @@ abstract class ScanManga : KeiSource() {
     override val imageFetch get() = Fetch.XHR
 
     companion object {
+        private val rankings = listOf(
+            "Tout" to "TOP-Manga-Webtoon-47.html",
+            "BD" to "TOP-BD-7.html",
+            "Novel" to "TOP-Novel.html",
+            "One Shot" to "TOP-One-Shot-3.html",
+            "Webcomic" to "TOP-Webcomics-14.html",
+            "Shonen" to "TOP-Shonen-56.html",
+            "Seinen" to "TOP-Seinen-13.html",
+            "Ecchi" to "TOP-Ecchi-11.html",
+            "Isekai" to "TOP-Isekai-58.html",
+            "Shojo" to "TOP-Shojo-40.html",
+            "Josei" to "TOP-Josei-28.html",
+            "Shonen-Ai" to "TOP-Shonen-Ai-8.html",
+            "Shojo-Ai" to "TOP-Shojo-Ai-3.html",
+            "Yuri" to "TOP-Yuri-34.html",
+            "Yaoi" to "TOP-Yaoi-111.html",
+            "Adulte" to "TOP-Adulte-58.html",
+            "Licencié" to "TOP-Licencie-37.html",
+        )
+
         private val MANGA_PATH_REGEX = Regex("""/\d+(?:-\d+)?/[^/]+\.html""")
     }
 }

@@ -177,6 +177,18 @@ abstract class ScanManga : KeiSource() {
             }
         }
 
+        if (chapters.isEmpty()) {
+            val desktopLinks = document.select("li.chapitre .chapitre_nom a[href*=/lecture-en-ligne/]")
+            if (desktopLinks.isNotEmpty()) {
+                return desktopLinks.map { link ->
+                    SChapter.create().apply {
+                        name = link.text()
+                        setUrlWithoutDomain(link.absUrl("href"))
+                    }
+                }
+            }
+        }
+
         if (chapters.isEmpty() && document.selectFirst("div.chapt_m") != null) {
             val platforms = document.select("a[href*=/plateforme-]").map { it.text() }.distinct()
                 .ifEmpty { listOf("le site de l'éditeur") }

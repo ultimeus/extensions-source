@@ -234,7 +234,17 @@ abstract class ScanManga : KeiSource() {
         val lelCall = captureLelCall(chapterUrl, chapterId)
             ?: throw Exception("Challenge Cloudflare. Résolvez-le dans la WebView, fermez-la et réessayez.")
 
-        val reply = sendLelCall(lelCall)
+        val payload = lelCall.reply?.let { reply ->
+            try {
+                readReaderPayload(reply, chapterId)
+            } catch (_: IOException) {
+                null
+            }
+        } ?: readReaderPayload(sendLelCall(lelCall), chapterId)
+        return payload.generateImageUrls().map { Page(it.first, url = chapterUrl, imageUrl = it.second) }
+    }
+
+    private fun readReaderPayload(reply: LelReply, chapterId: Int): UrlPayload {
         val contentType = reply.contentType?.toMediaTypeOrNull()?.let { "${it.type}/${it.subtype}" }
         val host = reply.finalHost?.takeIf(responseHostPattern::matches)
         val status = reply.status.takeIf { it != 0 }?.toString() ?: "unavailable"
@@ -256,13 +266,12 @@ abstract class ScanManga : KeiSource() {
         }
         if (failure != null) throw IOException("Scan-Manga: $failure ($diagnostics).")
 
-        val payload = try {
+        return try {
             dataAPI(reply.body, chapterId)
         } catch (_: Exception) {
             // Serialization exceptions can include a fragment of the response body.
             throw IOException("Scan-Manga: invalid reader payload ($diagnostics).")
         }
-        return payload.generateImageUrls().map { Page(it.first, url = chapterUrl, imageUrl = it.second) }
     }
 
     // The image host answers with a placeholder unless the Referer is the chapter page in full, as the reader sends it.
@@ -293,7 +302,7 @@ abstract class ScanManga : KeiSource() {
 
     /**
      * Cloudflare only accepts the reader's cf_clearance from a WebView, so the site's own reader runs in a hidden one
-     * and the lel call it makes is captured. Null as soon as a challenge shows up.
+     * and the lel reply is read in place. The original request is kept for WebViews where CORS blocks the reply.
      */
     private suspend fun readLelCall(chapterUrl: String, chapterId: Int): LelCall? {
         val bridge = List(16) { ('a'..'z').random() }.joinToString("")
@@ -329,9 +338,15 @@ abstract class ScanManga : KeiSource() {
             const original = window.fetch;
             window.fetch = function (input, init) {
                 if (!String(input.url || input).includes("/lel/$chapterId.json")) return original.call(this, input, init);
-                const request = new Request(input, init);
-                request.text().then((body) => window.$bridge.postMessage(JSON.stringify({ url: request.url, headers: Object.fromEntries(request.headers), body })));
-                return new Promise(() => {});
+                const request = new Request(input instanceof Request ? input.clone() : input, init);
+                const result = original.call(this, input, init);
+                const reply = result.then(
+                    (response) => ($readLelResponseJs)(response.clone()),
+                ).catch(() => null);
+                Promise.all([request.text(), reply]).then(([body, reply]) => {
+                    window.$bridge.postMessage(JSON.stringify({ url: request.url, headers: Object.fromEntries(request.headers), body, reply }));
+                });
+                return result;
             };
         })();
     """.trimIndent()
@@ -359,13 +374,7 @@ abstract class ScanManga : KeiSource() {
                 evaluateJs(
                     """
                     ((call) => fetch(call.url, { method: "POST", headers: { ...call.headers, "X-Requested-With": "XMLHttpRequest" }, body: call.body, credentials: "omit" })
-                        .then(async (response) => ({
-                            status: response.status,
-                            contentType: response.headers.get("content-type"),
-                            finalHost: response.url ? new URL(response.url).hostname : null,
-                            cloudflareChallenge: response.headers.get("cf-mitigated") === "challenge",
-                            body: await response.text(),
-                        }))
+                        .then($readLelResponseJs)
                         .catch(() => ({ status: 0, body: "" }))
                         .then((reply) => window.$bridge.postMessage(JSON.stringify(reply))))(${lelCall.toJsonString()})
                     """.trimIndent(),
@@ -375,6 +384,16 @@ abstract class ScanManga : KeiSource() {
             loadUrl("$apiOrigin/")
         }
     }
+
+    private val readLelResponseJs = """
+        async (response) => ({
+            status: response.status,
+            contentType: response.headers.get("content-type"),
+            finalHost: response.url ? new URL(response.url).hostname : null,
+            cloudflareChallenge: response.headers.get("cf-mitigated") === "challenge",
+            body: await response.text(),
+        })
+    """.trimIndent()
 
     private fun openChallengeWebView(chapterUrl: String) {
         val intent = Intent().apply {

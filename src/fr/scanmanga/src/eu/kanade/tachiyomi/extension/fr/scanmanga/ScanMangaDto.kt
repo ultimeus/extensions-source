@@ -34,6 +34,7 @@ class LelCall(
     val url: String,
     val headers: Map<String, String>,
     val body: String,
+    val reply: LelReply? = null,
 )
 
 @Serializable

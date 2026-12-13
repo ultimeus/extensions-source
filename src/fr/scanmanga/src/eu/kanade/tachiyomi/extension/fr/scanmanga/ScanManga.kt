@@ -23,12 +23,14 @@ import keiyoushi.utils.runWebView
 import keiyoushi.utils.toJsonString
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonElement
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.nodes.Document
@@ -211,11 +213,11 @@ abstract class ScanManga : KeiSource() {
     }
 
     // Pages
-    private val multipleSpaces = Regex("""\s+""")
+    private val responseHostPattern = Regex("[a-zA-Z0-9.-]{1,253}")
 
     private fun dataAPI(data: String, idc: Int): UrlPayload {
         if (data.contains("error")) {
-            error("Received error response from data API: ${multipleSpaces.replace(data, " ").trim()}")
+            error("Scan-Manga reader returned an error payload.")
         }
 
         val inflated = String(Base64.decode(data, Base64.NO_WRAP or Base64.NO_PADDING).inflate())
@@ -232,9 +234,35 @@ abstract class ScanManga : KeiSource() {
         val lelCall = captureLelCall(chapterUrl, chapterId)
             ?: throw Exception("Challenge Cloudflare. Résolvez-le dans la WebView, fermez-la et réessayez.")
 
-        return dataAPI(sendLelCall(lelCall), chapterId)
-            .generateImageUrls()
-            .map { Page(it.first, url = chapterUrl, imageUrl = it.second) }
+        val reply = sendLelCall(lelCall)
+        val contentType = reply.contentType?.toMediaTypeOrNull()?.let { "${it.type}/${it.subtype}" }
+        val host = reply.finalHost?.takeIf(responseHostPattern::matches)
+        val status = reply.status.takeIf { it != 0 }?.toString() ?: "unavailable"
+        val mitigation = when (reply.cloudflareChallenge) {
+            true -> "challenge"
+            false -> "absent"
+            null -> "unknown"
+        }
+        val diagnostics = "chapter=$chapterId, HTTP $status, content-type=${contentType ?: "unknown"}, " +
+            "final-host=${host ?: "unknown"}, cf-mitigated=$mitigation"
+
+        val failure = when {
+            reply.cloudflareChallenge == true -> "Cloudflare challenge"
+            reply.status == 0 -> "Reader request failed without an HTTP response"
+            reply.status != 200 -> "Reader request rejected"
+            contentType.equals("text/html", ignoreCase = true) ||
+                reply.body.trimStart { it.isWhitespace() || it == '\uFEFF' }.startsWith('<') -> "Reader returned HTML"
+            else -> null
+        }
+        if (failure != null) throw IOException("Scan-Manga: $failure ($diagnostics).")
+
+        val payload = try {
+            dataAPI(reply.body, chapterId)
+        } catch (_: Exception) {
+            // Serialization exceptions can include a fragment of the response body.
+            throw IOException("Scan-Manga: invalid reader payload ($diagnostics).")
+        }
+        return payload.generateImageUrls().map { Page(it.first, url = chapterUrl, imageUrl = it.second) }
     }
 
     // The image host answers with a placeholder unless the Referer is the chapter page in full, as the reader sends it.
@@ -313,23 +341,32 @@ abstract class ScanManga : KeiSource() {
      * from the app (HTTP 500, empty body) and the preflight from the chapter page, which WebView sends with its own
      * X-Requested-With. The call itself needs `X-Requested-With: XMLHttpRequest`: any other value gets a 404.
      */
-    private suspend fun sendLelCall(lelCall: LelCall): String {
+    private suspend fun sendLelCall(lelCall: LelCall): LelReply {
         val bridge = List(16) { ('a'..'z').random() }.joinToString("")
         val apiOrigin = lelCall.url.toHttpUrl().run { "$scheme://$host" }
 
         return runWebView(30.seconds) {
             userAgent = headers["User-Agent"]!!
             webMessageBridge(bridge, setOf(apiOrigin)) { message ->
-                val reply = message.parseAs<LelReply>()
-                if (reply.status == 200) resolve(reply.body) else reject(Exception("La liste des pages a été refusée (HTTP ${reply.status})."))
+                try {
+                    resolve(message.parseAs<LelReply>())
+                } catch (_: SerializationException) {
+                    reject(IOException("Scan-Manga: invalid reader response from WebView."))
+                }
             }
             // The API answers HTTP 500 to calls carrying cookies
             onPageFinished {
                 evaluateJs(
                     """
                     ((call) => fetch(call.url, { method: "POST", headers: { ...call.headers, "X-Requested-With": "XMLHttpRequest" }, body: call.body, credentials: "omit" })
-                        .then((response) => response.text().then((body) => ({ status: response.status, body })))
-                        .catch((error) => ({ status: 0, body: String(error) }))
+                        .then(async (response) => ({
+                            status: response.status,
+                            contentType: response.headers.get("content-type"),
+                            finalHost: response.url ? new URL(response.url).hostname : null,
+                            cloudflareChallenge: response.headers.get("cf-mitigated") === "challenge",
+                            body: await response.text(),
+                        }))
+                        .catch(() => ({ status: 0, body: "" }))
                         .then((reply) => window.$bridge.postMessage(JSON.stringify(reply))))(${lelCall.toJsonString()})
                     """.trimIndent(),
                 )

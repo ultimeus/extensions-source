@@ -40,6 +40,9 @@ class LelCall(
 class LelReply(
     val status: Int,
     val body: String,
+    val contentType: String? = null,
+    val finalHost: String? = null,
+    val cloudflareChallenge: Boolean? = null,
 )
 
 @Serializable

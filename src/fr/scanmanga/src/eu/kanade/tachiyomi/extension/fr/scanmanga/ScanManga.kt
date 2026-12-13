@@ -310,7 +310,10 @@ abstract class ScanManga : KeiSource() {
         return runWebView<LelCall?>(45.seconds) {
             userAgent = headers["User-Agent"]!!
             blockImages = true
-            setOriginMatchedHeader("X-Requested-With", "", siteOrigins)
+            if (System.getProperty("java.vm.name") == "Dalvik") {
+                // CEF has no Android app header. Its override would erase the site's own XMLHttpRequest header.
+                setOriginMatchedHeader("X-Requested-With", "", siteOrigins)
+            }
             webMessageBridge(bridge, siteOrigins) { message ->
                 val lelCall = message.parseAs<LelCall>()
                 // Third-party scripts share this page and can call the hook too

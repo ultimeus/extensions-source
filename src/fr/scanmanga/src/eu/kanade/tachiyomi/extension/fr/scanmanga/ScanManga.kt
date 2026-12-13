@@ -33,6 +33,7 @@ import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.io.IOException
 import kotlin.time.Duration.Companion.seconds
@@ -215,17 +216,13 @@ abstract class ScanManga : KeiSource() {
     // Pages
     private val responseHostPattern = Regex("[a-zA-Z0-9.-]{1,253}")
 
-    private fun dataAPI(data: String, idc: Int): UrlPayload {
-        if (data.contains("error")) {
-            error("Scan-Manga reader returned an error payload.")
-        }
-
+    private fun decodeReaderBody(data: String, idc: Int): String {
         val inflated = String(Base64.decode(data, Base64.NO_WRAP or Base64.NO_PADDING).inflate())
 
         // Remove trailing hex string and reverse
         val reversed = inflated.removeSuffix(idc.toString(16)).reversed()
 
-        return String(Base64.decode(reversed, Base64.DEFAULT)).parseAs<UrlPayload>()
+        return String(Base64.decode(reversed, Base64.DEFAULT))
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
@@ -246,7 +243,7 @@ abstract class ScanManga : KeiSource() {
         val payload = originalPayload ?: try {
             readReaderPayload(sendLelCall(lelCall), chapterId)
         } catch (e: IOException) {
-            throw IOException("Reader retry: ${e.message} Original request: $originalFailure.")
+            throw IOException("Reader retry: ${e.message} Original request: $originalFailure")
         }
         return payload.generateImageUrls().map { Page(it.first, url = chapterUrl, imageUrl = it.second) }
     }
@@ -268,21 +265,34 @@ abstract class ScanManga : KeiSource() {
             reply.cloudflareChallenge == true -> "Cloudflare challenge"
             reply.status == 0 -> "Reader request failed without an HTTP response"
             reply.status != 200 -> "Reader request rejected"
-            contentType.equals("text/html", ignoreCase = true) ||
-                reply.body.trimStart { it.isWhitespace() || it == '\uFEFF' }.startsWith('<') -> "Reader returned HTML"
             else -> null
         }
-        if (failure != null) {
-            val htmlKind = if (failure == "Reader returned HTML") ", html=${classifyReaderHtml(reply.body)}" else ""
-            throw IOException("Scan-Manga: $failure ($diagnostics$htmlKind).")
+        if (failure != null) throw IOException("Scan-Manga: $failure ($diagnostics).")
+
+        // The API can label its encoded response text/html. Check the content at both stages.
+        val body = reply.body.trim { it.isWhitespace() || it == '\uFEFF' }
+        if (body.startsWith('<')) throw readerHtmlError(body, "response", diagnostics)
+        val decoded = try {
+            if (body.startsWith('{')) body else decodeReaderBody(body, chapterId).trimStart { it.isWhitespace() || it == '\uFEFF' }
+        } catch (_: Exception) {
+            throw IOException("Scan-Manga: unreadable encoding ($diagnostics, length=${body.length}).")
         }
+        if (decoded.startsWith('<')) throw readerHtmlError(decoded, "decoded response", diagnostics)
 
         return try {
-            dataAPI(reply.body, chapterId)
-        } catch (_: Exception) {
+            decoded.parseAs<UrlPayload>()
+        } catch (_: SerializationException) {
             // Serialization exceptions can include a fragment of the response body.
             throw IOException("Scan-Manga: invalid reader payload ($diagnostics).")
         }
+    }
+
+    private fun readerHtmlError(body: String, stage: String, diagnostics: String): IOException {
+        val document = Jsoup.parse(body.take(32768))
+        val label = document.title().ifBlank { document.selectFirst("h1, h2")?.text().orEmpty() }
+        val title = label.takeIf { it.matches(Regex("""[\p{L}\d '’!:|.,–-]{1,80}""")) }
+            ?.replace(Regex("""[\d.]{5,}|[\w-]{20,}"""), "[redacted]")
+        return IOException("Scan-Manga: HTML in $stage ($diagnostics, html=${classifyReaderHtml(body)}, title=${title ?: "unknown"}, length=${body.length}).")
     }
 
     private fun classifyReaderHtml(body: String): String {

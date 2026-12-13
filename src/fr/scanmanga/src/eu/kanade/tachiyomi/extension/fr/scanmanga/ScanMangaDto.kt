@@ -44,6 +44,8 @@ class LelReply(
     val contentType: String? = null,
     val finalHost: String? = null,
     val cloudflareChallenge: Boolean? = null,
+    val redirected: Boolean? = null,
+    val samePath: Boolean? = null,
 )
 
 @Serializable
